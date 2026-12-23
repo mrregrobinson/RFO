@@ -10,10 +10,10 @@ Reg's device runs the game. Players' phones connect straight to it through the f
 
 | Who | Link |
 |---|---|
-| Players | https://mrregrobinson.github.io/rfo/ |
-| Reg (game master) | https://mrregrobinson.github.io/rfo/?host |
-| Test game, Reg | https://mrregrobinson.github.io/rfo/?host&room=test |
-| Test game, players | https://mrregrobinson.github.io/rfo/?room=test |
+| Players | https://mrregrobinson.github.io/RFO/ |
+| Reg (game master) | https://mrregrobinson.github.io/RFO/?host |
+| Test game, Reg | https://mrregrobinson.github.io/RFO/?host&room=test |
+| Test game, players | https://mrregrobinson.github.io/RFO/?room=test |
 
 The test game has its own scores, test players to fill empty seats, and buttons to preview
 the winner celebrations. Any other `room=` name makes another separate game.
