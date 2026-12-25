@@ -177,7 +177,7 @@ tr.me td { background: var(--gold-soft); }
   <p class="foot" id="foot">Made for Christmas 2026. No sign-in needed.</p>
 </div>
 
-<script src="peerjs.min.js"></script>
+<script src="mqtt.min.js"></script>
 <script>
 (() => {
 "use strict";
@@ -703,7 +703,7 @@ function renderNow() {
   who.replaceChildren(S.isReg ? h("span", null, "Game master: ", h("b", { text: "Reg" })) : me ? h("span", null, "Playing as ", h("b", { text: me.name })) : "");
   let body;
   if (S.unavailable) body = viewWaiting("The game couldn't load", "Reload the page. If it keeps happening, try another browser.");
-  else if (!S.gameLoaded || !S.playersLoaded) body = viewWaiting(NET.status === "nohost" ? "Waiting for Reg" : "Connecting to the game…", NET.status === "nohost" ? "Reg's game isn't open yet. Keep this page open and it will connect by itself." : S.slow ? "Still trying. Check your internet; this page keeps trying by itself." : null);
+  else if (!S.gameLoaded || !S.playersLoaded) body = viewWaiting(NET.status === "nohost" ? "Waiting for Reg" : "Connecting to the game…", NET.status === "nohost" ? "Reg's game isn't open yet. Keep this page open and it will connect by itself." : S.slow ? "Still trying. Check your internet, or switch between Wi-Fi and mobile data. This page keeps trying by itself." : null);
   else if (S.isReg) body = viewReg();
     else {
     body = viewPlayer();
@@ -981,7 +981,9 @@ async function playClip(key) {
 }
 const wait = ms => new Promise(r => setTimeout(r, ms));
 
-/* ---------- Peer-to-peer sync: Reg's device hosts the game, players connect to it ----------
+/* ---------- Sync through public message relays: Reg's device runs the game ----------
+   Every device connects out to public MQTT relays over a normal secure web connection,
+   so it works on mobile data and Wi-Fi alike. Two relays are used at once for resilience.
    The store below mimics the small slice of a document database the game uses:
    doc(path).set / .delete / .onSnapshot and collection(path).onSnapshot. */
 const QS = new URLSearchParams(location.search);
@@ -989,12 +991,8 @@ const DEFAULT_ROOM = "reg-xmas-2026";
 const ROOM = (QS.get("room") || DEFAULT_ROOM).toLowerCase().replace(/[^a-z0-9-]/g, "").slice(0, 40) || DEFAULT_ROOM;
 const IS_HOST = QS.has("host");
 const TEST_ROOM = ROOM !== DEFAULT_ROOM;
-const PEER_ID = "xmas-trivia-match-" + ROOM;
-const PEER_OPTS = (() => {
-  const o = { debug: 0 };
-  if (QS.get("peerhost")) { o.host = QS.get("peerhost"); o.port = +(QS.get("peerport") || 9000); o.path = "/"; o.secure = false; }
-  return o;
-})();
+const BASE = "rfo-xmas-trivia-k7q2/" + ROOM;
+const BROKERS = QS.get("relay") ? [QS.get("relay")] : ["wss://broker.emqx.io:8084/mqtt", "wss://broker.hivemq.com:8884/mqtt"];
 const clone = x => x === undefined ? undefined : JSON.parse(JSON.stringify(x));
 function snapDoc(id, data) { return { id, exists: data != null, data: () => clone(data), metadata: { fromCache: false } }; }
 class Store {
@@ -1019,122 +1017,110 @@ class Store {
   }
   replace(docs) { this.docs = docs || {}; this.ready = true; this.subs.forEach(s => this.fireOne(s)); }
 }
-const NET = { status: "starting", note: "", link: "" };
+const NET = { status: "starting", note: "", uid: null };
 function lsGet(k) { try { return localStorage.getItem(k); } catch (e) { return null; } }
 function lsSet(k, v) { try { localStorage.setItem(k, v); } catch (e) {} }
 const randId = () => Math.random().toString(36).slice(2, 10) + Date.now().toString(36).slice(-4);
+const parse = buf => { try { return JSON.parse(typeof buf === "string" ? buf : new TextDecoder().decode(buf)); } catch (e) { return null; } };
+
+// Connect to every relay; returns helpers to publish on all of them.
+function relays(onMessage, onConnect, onNet) {
+  const clients = BROKERS.map(url => {
+    const c = mqtt.connect(url, { clientId: "xt_" + randId(), clean: true, keepalive: 20, reconnectPeriod: 2500, connectTimeout: 10000, protocolVersion: 4 });
+    c.on("connect", () => { onConnect(c); onNet(); });
+    c.on("message", (topic, payload) => onMessage(topic, parse(payload), c));
+    c.on("close", onNet); c.on("offline", onNet); c.on("error", () => {});
+    return c;
+  });
+  return {
+    any: () => clients.some(c => c.connected),
+    pub: (topic, obj, opts) => { const s = JSON.stringify(obj); clients.forEach(c => { if (c.connected) c.publish(topic, s, opts || { qos: 0 }); }); },
+    clients
+  };
+}
 
 function startHost(onNet) {
   const key = "xt-state-" + ROOM;
   let saved = {}; try { saved = JSON.parse(lsGet(key) || "{}") || {}; } catch (e) {}
-  const conns = new Map(); // conn -> uid
-  const seen = new Map();  // uid -> last heartbeat time
+  const seen = new Map();   // uid -> last heartbeat
+  const done = new Map();   // uid:id -> ack, so a write arriving on both relays is applied once
+  let seq = 0;
   const store = new Store(async op => { apply(op); });
   const persist = () => lsSet(key, JSON.stringify(store.docs));
-  const broadcast = () => { for (const c of conns.keys()) if (c.open) try { c.send({ t: "state", docs: store.docs }); } catch (e) {} };
+  const R = relays((topic, msg) => {
+    if (!msg) return;
+    const parts = topic.split("/"), kind = parts[parts.length - 2], uid = (parts[parts.length - 1] || "").slice(0, 40);
+    if (kind === "hb") { seen.set(uid, Date.now()); return; }
+    if (kind !== "w" || !uid) return;
+    seen.set(uid, Date.now());
+    const k = uid + ":" + msg.id;
+    if (done.has(k)) return R.pub(BASE + "/ack/" + uid, done.get(k), { qos: 1 });
+    const ack = handle(uid, msg.op || {});
+    ack.id = msg.id; done.set(k, ack); if (done.size > 500) done.delete(done.keys().next().value);
+    R.pub(BASE + "/ack/" + uid, ack, { qos: 1 });
+  }, c => {
+    c.subscribe([BASE + "/w/+", BASE + "/hb/+"], { qos: 1 });
+    c.publish(BASE + "/state", JSON.stringify(stateMsg()), { qos: 1, retain: true });
+  }, () => { NET.status = R && R.any() ? "online" : "reconnecting"; NET.note = NET.status === "online" ? "" : "Can't reach the game relay. Check this device's internet."; onNet(); });
+  function stateMsg() { return { t: Date.now(), seq: ++seq, docs: store.docs }; }
+  const broadcast = () => R.pub(BASE + "/state", stateMsg(), { qos: 1, retain: true });
   function apply(op) {
     if (op.op === "set") store.docs[op.path] = op.data; else delete store.docs[op.path];
     persist(); store.replace(store.docs); broadcast();
   }
-  function handle(c, msg) {
-    if (msg && msg.t === "ping") { const u = conns.get(c); if (u) seen.set(u, Date.now()); return; }
-    if (!msg || msg.t !== "write") return;
-    const uid = conns.get(c), op = msg.op || {};
-    const reply = (ok, code) => { try { c.send({ t: "ack", id: msg.id, ok, code }); } catch (e) {} };
-    // Players may only write their own seat, with a valid name that nobody else holds.
-    if (!uid || op.path !== "players/" + uid) return reply(false, "forbidden");
-    if (op.op === "delete") { apply({ op: "delete", path: op.path }); return reply(true); }
+  // Players may only write their own seat, with a valid name that nobody else holds.
+  function handle(uid, op) {
+    const path = "players/" + uid;
+    if (op.path !== path) return { ok: false, code: "forbidden" };
+    if (op.op === "delete") { apply({ op: "delete", path }); return { ok: true }; }
     const d = op.data || {};
-    if (!PLAYERS.includes(d.name)) return reply(false, "bad_name");
-    const other = Object.entries(store.docs).find(([k, v]) => k.startsWith("players/") && k !== op.path && v && v.name === d.name);
-    if (other) return reply(false, "taken");
-    const clean = { name: d.name, picks: (d.picks && typeof d.picks === "object") ? d.picks : {}, locked: (d.locked && typeof d.locked === "object") ? d.locked : {} };
-    apply({ op: "set", path: op.path, data: clone(clean) }); reply(true);
+    if (!PLAYERS.includes(d.name)) return { ok: false, code: "bad_name" };
+    const other = Object.entries(store.docs).find(([k, v]) => k.startsWith("players/") && k !== path && v && v.name === d.name);
+    if (other) return { ok: false, code: "taken" };
+    apply({ op: "set", path, data: clone({ name: d.name, picks: (d.picks && typeof d.picks === "object") ? d.picks : {}, locked: (d.locked && typeof d.locked === "object") ? d.locked : {} }) });
+    return { ok: true };
   }
-  let peer = null, retry = 0;
-  function open() {
-    try { if (peer) peer.destroy(); } catch (e) {}
-    NET.status = "starting"; onNet();
-    peer = new Peer(PEER_ID, PEER_OPTS);
-    peer.on("open", () => { retry = 0; NET.status = "online"; NET.note = ""; onNet(); });
-    peer.on("connection", c => {
-      const uid = c.metadata && typeof c.metadata.uid === "string" ? c.metadata.uid.slice(0, 40) : null;
-      c.on("open", () => { conns.set(c, uid); if (uid) seen.set(uid, Date.now()); onNet(); try { c.send({ t: "state", docs: store.docs }); } catch (e) {} });
-      c.on("data", m => handle(c, m));
-      const gone = () => { conns.delete(c); onNet(); };
-      c.on("close", gone); c.on("error", gone);
-    });
-    peer.on("disconnected", () => { NET.status = "reconnecting"; onNet(); try { peer.reconnect(); } catch (e) {} });
-    peer.on("error", e => {
-      if (e.type === "unavailable-id") {
-        NET.status = "busy";
-        NET.note = "Another device is already hosting this game. Close the game on that device; this one will take over by itself.";
-      } else if (e.type === "peer-unavailable") return;
-      else { NET.status = "reconnecting"; NET.note = "Can't reach the connection service. Check this device's internet."; }
-      onNet();
-      clearTimeout(open.t); open.t = setTimeout(open, Math.min(15000, 3000 + 2000 * retry++));
-    });
-  }
-  store.replace(saved);
-  open();
-  // A player counts as connected if their phone checked in recently (closed connections can take a while to notice)
-  NET.connected = () => new Set([...conns.values()].filter(u => u && Date.now() - (seen.get(u) || 0) < 10000));
+  setInterval(() => R.pub(BASE + "/hosthb", { t: Date.now() }), 4000);
   setInterval(onNet, 3000);
+  NET.connected = () => new Set([...seen.entries()].filter(([, t]) => Date.now() - t < 12000).map(([u]) => u));
+  store.replace(saved);
   return store;
 }
 
 function startPlayer(onNet) {
   let uid = lsGet("xt-uid");
   if (!uid) { uid = "p-" + randId(); lsSet("xt-uid", uid); }
-  let peer = null, conn = null, seq = 0, lastTry = 0;
-  const pending = new Map();
-  const store = new Store(op => new Promise((res, rej) => {
-    if (!conn || !conn.open) { const e = new Error("offline"); e.code = "offline"; return rej(e); }
-    const id = ++seq;
-    pending.set(id, { res, rej });
-    try { conn.send({ t: "write", id, op }); } catch (e) { pending.delete(id); return rej(e); }
-    setTimeout(() => { if (pending.has(id)) { pending.delete(id); const e = new Error("timeout"); e.code = "timeout"; rej(e); } }, 8000);
-  }));
-  function makePeer() {
-    try { if (peer) peer.destroy(); } catch (e) {}
-    peer = new Peer(PEER_OPTS);
-    peer.on("open", () => connect());
-    peer.on("disconnected", () => { try { peer.reconnect(); } catch (e) {} });
-    peer.on("error", e => {
-      if (e.type === "peer-unavailable") { NET.status = "nohost"; onNet(); }
-      else if (["network", "server-error", "socket-error", "socket-closed"].includes(e.type)) { NET.status = "offline"; onNet(); }
-    });
-  }
-  function connect() {
-    if (!peer || peer.destroyed) return makePeer();
-    if (peer.disconnected || !peer.open) return;
-    lastTry = Date.now();
-    try { if (conn) conn.close(); } catch (e) {}
-    const c = peer.connect(PEER_ID, { reliable: true, metadata: { uid } });
-    conn = c;
-    c.on("open", () => { if (conn !== c) return; NET.status = "online"; onNet(); });
-    c.on("data", m => {
-      if (conn !== c || !m) return;
-      if (m.t === "state") store.replace(m.docs);
-      else if (m.t === "ack" && pending.has(m.id)) {
-        const p = pending.get(m.id); pending.delete(m.id);
-        if (m.ok) p.res(); else { const e = new Error(m.code); e.code = m.code; p.rej(e); }
-      }
-    });
-    const lost = () => { if (conn !== c) return; conn = null; if (NET.status === "online") { NET.status = "reconnecting"; onNet(); } };
-    c.on("close", lost); c.on("error", lost);
-  }
-  setInterval(() => { if (conn && conn.open) try { conn.send({ t: "ping" }); } catch (e) {} }, 3000);
-  // Watchdog: keep trying to reach Reg's device (phones drop connections when they sleep)
-  setInterval(() => {
-    if (conn && conn.open) return;
-    if (!peer || peer.destroyed) return makePeer();
-    if (peer.disconnected) { try { peer.reconnect(); } catch (e) {} return; }
-    if (Date.now() - lastTry > 5000) connect();
-  }, 1000);
-  document.addEventListener("visibilitychange", () => { if (!document.hidden && !(conn && conn.open)) { lastTry = 0; } });
-  makePeer();
   NET.uid = uid;
+  let seq = 0, lastT = 0, lastSeq = 0, hostSeen = 0, linkedAt = 0;
+  const pending = new Map();
+  const status = () => {
+    const was = NET.status;
+    if (R.any() && !linkedAt) linkedAt = Date.now();
+    // Allow a few seconds after connecting for Reg's device to check in before saying it's missing
+    NET.status = !R.any() ? "offline" : (Date.now() - hostSeen < 13000 || Date.now() - linkedAt < 7000) ? "online" : "nohost";
+    if (was !== NET.status) onNet();
+  };
+  const R = relays((topic, msg) => {
+    if (!msg) return;
+    if (topic === BASE + "/hosthb") { hostSeen = Date.now(); return status(); }
+    if (topic === BASE + "/state") {
+      if (msg.t < lastT || (msg.t === lastT && msg.seq <= lastSeq)) return;
+      lastT = msg.t; lastSeq = msg.seq; store.replace(msg.docs); return;
+    }
+    if (topic === BASE + "/ack/" + uid && pending.has(msg.id)) {
+      hostSeen = Date.now(); status();
+      const p = pending.get(msg.id); pending.delete(msg.id);
+      if (msg.ok) p.res(); else { const e = new Error(msg.code); e.code = msg.code; p.rej(e); }
+    }
+  }, c => c.subscribe([BASE + "/state", BASE + "/hosthb", BASE + "/ack/" + uid], { qos: 1 }), () => status());
+  const store = new Store(op => new Promise((res, rej) => {
+    if (!R.any()) { const e = new Error("offline"); e.code = "offline"; return rej(e); }
+    const id = ++seq + "-" + randId().slice(0, 4);
+    pending.set(id, { res, rej });
+    R.pub(BASE + "/w/" + uid, { id, op }, { qos: 1 });
+    setTimeout(() => { if (pending.has(id)) { pending.delete(id); const e = new Error("timeout"); e.code = "timeout"; rej(e); } }, 9000);
+  }));
+  setInterval(() => { R.pub(BASE + "/hb/" + uid, { t: Date.now() }); status(); }, 3000);
   return store;
 }
 
@@ -1148,10 +1134,10 @@ async function keepAwake() {
   try { if (navigator.wakeLock && !wakeLock && !document.hidden) { wakeLock = await navigator.wakeLock.request("screen"); wakeLock.addEventListener("release", () => { wakeLock = null; }); } } catch (e) {}
 }
 document.addEventListener("visibilitychange", keepAwake);
-function joinLink() { const u = new URL(location.href); u.search = ""; u.hash = ""; if (TEST_ROOM) u.searchParams.set("room", ROOM); for (const k of ["peerhost", "peerport"]) if (QS.get(k)) u.searchParams.set(k, QS.get(k)); return u.toString(); }
+function joinLink() { const u = new URL(location.href); u.search = ""; u.hash = ""; if (TEST_ROOM) u.searchParams.set("room", ROOM); for (const k of ["relay"]) if (QS.get(k)) u.searchParams.set(k, QS.get(k)); return u.toString(); }
 async function init() {
   if (TEST_ROOM) document.getElementById("foot").textContent = "Test game (" + ROOM + "). Its picks and scores are separate from the real game.";
-  if (typeof Peer !== "function") { S.unavailable = true; render(); return; }
+  if (typeof mqtt === "undefined") { S.unavailable = true; render(); return; }
   S.isOwner = IS_HOST; S.isReg = IS_HOST;
   const timer = setTimeout(() => { S.slow = true; render(); }, 10000);
   const settle = () => { clearTimeout(timer); S.slow = false; };

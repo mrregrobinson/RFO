@@ -2,9 +2,10 @@
 
 A live, multiplayer Christmas matching game. No accounts or sign-in needed.
 
-Reg's device runs the game. Players' phones connect straight to it through the free
-[PeerJS](https://peerjs.com) matchmaking service. Everything is in `index.html`
-(plus a local copy of `peerjs.min.js`).
+Reg's device runs the game. Every device talks to it through two free public message
+relays (EMQX and HiveMQ, used together) over a normal secure web connection, so it
+works on mobile data and Wi-Fi alike. Everything is in `index.html` (plus a local copy
+of the `mqtt.min.js` client).
 
 ## Links (once GitHub Pages is on)
 
@@ -24,6 +25,7 @@ the winner celebrations. Any other `room=` name makes another separate game.
   It holds the game and the answers; if it closes or the device sleeps, players
   reconnect by themselves once it's back. A laptop on power works best.
 - Only open the game master link on one device at a time.
+- The relays are public, so the game's progress (names, picks, revealed answers) passes through them. Nothing private is in it.
 - The game and players' seats are saved on Reg's device, so a reload picks up where it left off.
   "Reset game" in the game master view starts over.
 
